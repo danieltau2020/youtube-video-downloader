@@ -1,17 +1,22 @@
 /**
  * YouTube Video Downloader API Service
- * API: youtube-media-downloader.p.rapidapi.com
- * Endpoint (from RapidAPI curl):
- *   /v2/video/details?videoId={id}&urlAccess=normal&videos=auto&audios=auto
- *
- * Reality from the response JSON:
- *   - videos.items are VIDEO-ONLY (hasAudio:false)
- *   - the real audio is a separate track in audios.items (pick acont=original)
- *   The UI muxes them together with ffmpeg.wasm.
+ * API: youtube-video-fast-downloader-24-7.p.rapidapi.com
+ * Returns MUXED (video+audio) links that are NOT IP-locked, so they
+ * download reliably through our Netlify Function on free static hosting.
  */
 
 const RAPIDAPI_KEY = import.meta.env.VITE_RAPIDAPI_KEY;
-const RAPIDAPI_HOST = 'youtube-media-downloader.p.rapidapi.com';
+const RAPIDAPI_HOST = 'youtube-video-fast-downloader-24-7.p.rapidapi.com';
+
+const ITAG_MAP = {
+  18:  { res: '360p',  container: 'MP4' },
+  22:  { res: '720p',  container: 'MP4' },
+  37:  { res: '1080p', container: 'MP4' },
+  59:  { res: '480p',  container: 'MP4' },
+  43:  { res: '360p',  container: 'WEBM' },
+  44:  { res: '720p',  container: 'WEBM' },
+  45:  { res: '1080p', container: 'WEBM' },
+};
 
 export function extractVideoId(url) {
   if (!url) return null;
@@ -23,6 +28,16 @@ export function extractVideoId(url) {
   return null;
 }
 
+const isImage = (u) =>
+  /\.(jpg|jpeg|png|gif|webp)(\?|$)/i.test(u) ||
+  /thumbnail|thumb|mqdefault|hqdefault|maxres|sddefault|logo|icon/i.test(u);
+const isSourcePage = (u) =>
+  /youtube\.com\/watch|youtu\.be\/|youtube\.com\/shorts|youtube\.com\/embed/i.test(u);
+const isPlayableUrl = (u) =>
+  typeof u === 'string' && /^https?:\/\//.test(u) && !isImage(u) && !isSourcePage(u);
+
+const getItag = (url) => { const m = String(url).match(/[?&]itag=(\d+)/i); return m ? Number(m[1]) : null; };
+const heightOf = (res) => { const m = String(res).match(/(\d+)p/i); return m ? Number(m[1]) : 0; };
 const bytesToSize = (bytes) => {
   const n = Number(bytes);
   if (!n || Number.isNaN(n)) return 'Unknown';
@@ -32,103 +47,110 @@ const bytesToSize = (bytes) => {
   return `${v.toFixed(1)} ${units[i]}`;
 };
 
-// Codec compatibility: H.264 (avc1) plays everywhere; AV1 (av01) does not.
-const codecRank = (mimeType = '') => {
-  if (/avc1/i.test(mimeType)) return 0;
-  if (/vp9/i.test(mimeType))  return 1;
-  if (/av01/i.test(mimeType)) return 2;
-  return 3;
-};
+const GENERIC_KEYS = new Set([
+  'file', 'reserved file', 'url', 'link', 'downloadurl', 'dlink', 'videourl',
+  'video', 'audio', 'data', 'contents', 'formats', 'qualities', 'links',
+  'result', 'results', 'item', 'items', '0', '1', '2', '3', '4', '5',
+]);
 
-function buildFormats(videos) {
-  // Keep only mp4 (so it muxes into .mp4 cleanly), drop AV1,
-  // then collapse to ONE entry per resolution (the most compatible codec).
-  const best = new Map();
-  for (const v of videos) {
-    if (!v.url || v.extension !== 'mp4') continue;
-    const rank = codecRank(v.mimeType);
-    if (rank >= 2) continue; // skip AV1
-    const quality = v.quality || `${v.height || '?'}p`;
-    const prev = best.get(quality);
-    if (!prev || rank < prev._rank || (rank === prev._rank && (v.size || 0) < (prev._size || 0))) {
-      best.set(quality, {
-        url: v.url,
-        quality,
-        type: 'MP4',
-        size: v.sizeText || bytesToSize(v.size),
-        height: v.height || 0,
-        _rank: rank,
-        _size: v.size || 0,
-      });
-    }
-  }
-  return Array.from(best.values()).sort((a, b) => b.height - a.height);
+function buildFormat(url, obj, parentKey) {
+  const itag = obj.itag != null ? Number(obj.itag) : getItag(url);
+  const meta = itag != null ? ITAG_MAP[itag] : null;
+  let res =
+    obj.qualityLabel || obj.quality || obj.resolution ||
+    (obj.height ? `${obj.height}p` : null) || (meta ? meta.res : null);
+  if (!res && parentKey && !GENERIC_KEYS.has(parentKey.toLowerCase()) && /\d+p/i.test(parentKey))
+    res = parentKey;
+  res = res || (itag != null ? `Stream ${itag}` : 'HD');
+  let container = null;
+  if (obj.mimeType) { const m = String(obj.mimeType).match(/video\/([a-z0-9]+)/i); if (m) container = m[1].toUpperCase(); }
+  if (!container && meta) container = meta.container;
+  if (!container) container = /\.webm/i.test(url) ? 'WEBM' : 'MP4';
+  return {
+    url,
+    quality: res,
+    type: container,
+    size: bytesToSize(obj.contentLength || obj.size || obj.filesize || obj.file_size),
+    height: heightOf(res),
+  };
 }
 
-// Pick the ORIGINAL-language audio (not a dubbed ar/bn/de/... track),
-// preferring AAC (m4a) so it muxes into MP4 with no re-encode.
-function pickAudio(audios) {
-  if (!Array.isArray(audios) || audios.length === 0) return null;
-  const isOriginal = (a) => /acont%3Doriginal|acont=original/i.test(a.url || '');
-  const withUrl = audios.filter((a) => a.url);
-  const m4a = withUrl.filter((a) => a.extension === 'm4a');
-  const pool = m4a.length ? m4a : withUrl;
-  const original = pool.filter(isOriginal);
-  const chosen = (original.length ? original : pool)
-    .slice()
-    .sort((a, b) => (b.size || 0) - (a.size || 0))[0];
-  if (!chosen) return null;
-  return { url: chosen.url, ext: chosen.extension === 'm4a' ? 'm4a' : 'weba' };
+function deepFindFormats(node, acc, depth = 0, parentKey = '') {
+  if (node == null || depth > 14) return;
+  if (typeof node === 'string') {
+    if (isPlayableUrl(node) && parentKey && !GENERIC_KEYS.has(parentKey.toLowerCase()))
+      acc.push(buildFormat(node, {}, parentKey));
+    return;
+  }
+  if (Array.isArray(node)) { node.forEach((n) => deepFindFormats(n, acc, depth + 1, parentKey)); return; }
+  if (typeof node === 'object') {
+    const direct = node.url || node.link || node.downloadUrl || node.dlink || node.videoUrl;
+    if (isPlayableUrl(direct)) acc.push(buildFormat(direct, node, parentKey));
+    for (const [key, value] of Object.entries(node)) {
+      if (['url', 'link', 'downloadUrl', 'dlink', 'videoUrl'].includes(key)) continue;
+      deepFindFormats(value, acc, depth + 1, key);
+    }
+  }
+}
+
+function deepFindTitle(node, depth = 0) {
+  if (node == null || depth > 12) return null;
+  if (Array.isArray(node)) { for (const v of node) { const t = deepFindTitle(v, depth + 1); if (t) return t; } return null; }
+  if (typeof node === 'object') {
+    for (const [k, v] of Object.entries(node)) {
+      if (/^(title|name)$/i.test(k) && typeof v === 'string' && v.trim()) return v.trim();
+    }
+    for (const v of Object.values(node)) { const t = deepFindTitle(v, depth + 1); if (t) return t; }
+  }
+  return null;
+}
+
+async function fetchOnce(path, videoId) {
+  const url = `https://${RAPIDAPI_HOST}${path}/${encodeURIComponent(videoId)}?return_available_quality=true`;
+  const response = await fetch(url, {
+    method: 'GET',
+    headers: { 'X-RapidAPI-Key': RAPIDAPI_KEY, 'X-RapidAPI-Host': RAPIDAPI_HOST },
+  });
+  const text = await response.text();
+  let data; try { data = JSON.parse(text); } catch { data = null; }
+  return { ok: response.ok, data };
 }
 
 export async function getVideoDetails(videoId) {
   if (!RAPIDAPI_KEY) {
-    throw new Error("The downloader isn't set up yet. Please add your API key and redeploy.");
+    throw new Error("The downloader isn't set up yet. Please add your key and redeploy.");
   }
 
-  const url =
-    `https://${RAPIDAPI_HOST}/v2/video/details` +
-    `?videoId=${encodeURIComponent(videoId)}` +
-    `&urlAccess=normal&videos=auto&audios=auto`;
+  const attempts = ['/download_video', '/get_video', '/video'];
+  let lastData = null;
 
-  let response;
-  try {
-    response = await fetch(url, {
-      method: 'GET',
-      headers: { 'X-RapidAPI-Key': RAPIDAPI_KEY, 'X-RapidAPI-Host': RAPIDAPI_HOST },
-    });
-  } catch {
-    throw new Error("We couldn't reach the video service. Please check your connection and try again.");
+  for (const path of attempts) {
+    let res;
+    try { res = await fetchOnce(path, videoId); } catch { continue; }
+    if (res.data) lastData = res.data;
+    if (!res.ok) continue;
+
+    const acc = [];
+    deepFindFormats(res.data, acc);
+    const byUrl = new Map();
+    for (const f of acc) if (f.url && !byUrl.has(f.url)) byUrl.set(f.url, f);
+    let formats = Array.from(byUrl.values());
+
+    if (formats.length > 0) {
+      formats.sort((a, b) => b.height - a.height);
+      const d = res.data || {};
+      const title = d.title || d.videoDetails?.title || d.data?.title || deepFindTitle(d) || 'YouTube Video';
+      const thumbnail =
+        d.thumbnail ||
+        d.videoDetails?.thumbnail?.thumbnails?.slice(-1)[0]?.url ||
+        `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`;
+      return { title, thumbnail, formats };
+    }
   }
 
-  let data = null;
-  try { data = await response.json(); } catch { /* not JSON */ }
-  console.log('Raw API response:', data);
-
-  if (!response.ok || !data || data.errorId !== 'Success') {
-    throw new Error(
-      "We couldn't open this video. It may be private, age‑restricted, or not available in your area. Please try a different one."
-    );
+  const apiMsg = lastData && (lastData.message || lastData.msg || lastData.error);
+  if (apiMsg && /private|age|restrict|unavailable|region|not found|invalid/i.test(apiMsg)) {
+    throw new Error("We couldn't open this video. It may be private, age‑restricted, or not available in your area. Please try a different one.");
   }
-
-  const title = data.title || 'YouTube Video';
-  const thumbs = data.thumbnails || [];
-  const thumbnail = thumbs.length
-    ? thumbs[thumbs.length - 1].url
-    : `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`;
-
-  const formats = buildFormats((data.videos && data.videos.items) || []);
-  if (formats.length === 0) {
-    throw new Error("There's no downloadable copy of this video right now. Please try another one.");
-  }
-
-  const audio = pickAudio((data.audios && data.audios.items) || []);
-
-  return {
-    title,
-    thumbnail,
-    formats,
-    audioUrl: audio ? audio.url : null,
-    audioExt: audio ? audio.ext : null,
-  };
+  throw new Error("We couldn't get a download link for this video. It may be temporarily unavailable — please try again or use another link.");
 }
