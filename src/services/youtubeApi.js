@@ -1,8 +1,12 @@
 /**
  * YouTube Video Downloader API Service
  * API: youtube-media-downloader.p.rapidapi.com
- * Working free-tier params (from RapidAPI curl):
- *   /v2/video/details?videoId={id}&urlAccess=normal&videos=auto&audios=auto
+ * Working free-tier endpoint (from the RapidAPI curl):
+ *   GET /v2/video/details?videoId={id}&urlAccess=proxy&videos=auto&audios=auto
+ *
+ * IMPORTANT: urlAccess=proxy makes the returned links fetchable from our
+ * Netlify Function. urlAccess=normal returns googlevideo links that are
+ * locked to the scraper's IP and fail mid-download.
  *
  * videos.items are VIDEO-ONLY (hasAudio:false); audios.items holds the
  * separate audio track. The UI muxes them with ffmpeg.wasm.
@@ -37,7 +41,6 @@ const codecRank = (mimeType = '') => {
   if (/av01/i.test(mimeType)) return 2;   // AV1 — patchy support
   return 3;
 };
-
 const heightOf = (q) => { const m = String(q).match(/(\d+)p/i); return m ? Number(m[1]) : 0; };
 
 function buildFormats(videos) {
@@ -67,6 +70,7 @@ function buildFormats(videos) {
 function pickAudio(audios) {
   if (!Array.isArray(audios) || audios.length === 0) return null;
   const isOriginal = (a) => /acont%3Doriginal|acont=original/i.test(a.url || '');
+  // AAC (m4a) muxes into MP4 cleanly; Opus (weba) needs a re-encode.
   const m4a = audios.filter((a) => a.extension === 'm4a' && a.url);
   const pool = m4a.length ? m4a : audios.filter((a) => a.url);
   const original = pool.filter(isOriginal);
@@ -82,11 +86,11 @@ export async function getVideoDetails(videoId) {
     throw new Error("The downloader isn't set up yet. Please add your key and redeploy.");
   }
 
-  // EXACT working free-tier parameters (urlAccess=normal, not proxy).
+  // urlAccess=proxy => links are not locked to one IP, so they actually download.
   const url =
     `https://${RAPIDAPI_HOST}/v2/video/details` +
     `?videoId=${encodeURIComponent(videoId)}` +
-    `&urlAccess=normal&videos=auto&audios=auto`;
+    `&urlAccess=proxy&videos=auto&audios=auto`;
 
   let response;
   try {
