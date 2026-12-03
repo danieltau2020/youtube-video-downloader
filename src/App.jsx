@@ -16,7 +16,7 @@ function App() {
           </svg>
           <h1>YouTube Video Downloader</h1>
         </div>
-        <p className="tagline">Download videos in HD, MP4 format</p>
+        <p className="tagline">Download videos in MP4 format with sound</p>
       </header>
 
       <main className="app-main">

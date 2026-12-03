@@ -32,7 +32,6 @@ function Downloader() {
     }
   };
 
-  // Download through our same-origin proxy so the file saves with the real title.
   const handleDownload = (format, index) => {
     if (!format || !format.url) { setError("We couldn't start this download. Please try again."); return; }
     setError('');
@@ -135,9 +134,21 @@ function Downloader() {
       </form>
 
       <div className="features">
-        <div className="feature"><div className="feature-icon">🎬</div><h4>HD Quality</h4><p>Up to 1080p resolution</p></div>
-        <div className="feature"><div className="feature-icon">⚡</div><h4>Fast Processing</h4><p>Instant video links</p></div>
-        <div className="feature"><div className="feature-icon">📱</div><h4>All Devices</h4><p>Works on mobile &amp; desktop</p></div>
+        <div className="feature">
+          <div className="feature-icon">🎬</div>
+          <h4>Good Quality</h4>
+          <p>Up to 720p resolution with sound</p>
+        </div>
+        <div className="feature">
+          <div className="feature-icon">⚡</div>
+          <h4>Fast Processing</h4>
+          <p>Instant video links</p>
+        </div>
+        <div className="feature">
+          <div className="feature-icon">📱</div>
+          <h4>All Devices</h4>
+          <p>Works on mobile &amp; desktop</p>
+        </div>
       </div>
     </div>
   );
