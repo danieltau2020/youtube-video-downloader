@@ -6,6 +6,10 @@
   directory = "netlify/functions"
   node_bundler = "esbuild"
 
+# Increase timeout for large video downloads (max 26 seconds on free tier)
+[functions.download]
+  timeout = 26
+
 [[redirects]]
   from = "/download"
   to = "/.netlify/functions/download"

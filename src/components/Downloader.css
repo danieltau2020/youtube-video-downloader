@@ -309,6 +309,16 @@
 
 .notice-icon { font-size: 1.1rem; }
 
+.download-warning {
+  margin-top: 0.5rem;
+  font-size: 0.85rem;
+  color: #c53030;
+  background: #fff5f5;
+  padding: 0.5rem 0.75rem;
+  border-radius: 6px;
+  display: inline-block;
+}
+
 @media (max-width: 600px) {
   .downloader-card {
     padding: 1.5rem;

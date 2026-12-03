@@ -129,6 +129,7 @@ function Downloader() {
                 onError={(e) => { e.target.src = `https://img.youtube.com/vi/${extractVideoId(url)}/hqdefault.jpg`; }}
               />
               <h3 className="video-title">{videoData.title}</h3>
+              <p className="download-warning">⚠️ Download immediately — links expire quickly</p>
             </div>
 
             <div className="formats-section">

@@ -43,8 +43,6 @@ export default async (request) => {
     `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(name)}`;
 
   // HEAD: used by the client to ask "is the proxy alive?" without downloading.
-  // On Netlify this returns 200 + a video content-type. On Vite (no function)
-  // the SPA fallback returns text/html, so the client knows to fall back.
   if (request.method === 'HEAD') {
     return new Response(null, {
       status: 200,
