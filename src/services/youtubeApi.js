@@ -1,8 +1,11 @@
 /**
  * YouTube Video Downloader API Service
  * API: youtube-media-downloader.p.rapidapi.com
- * Uses urlAccess=proxy so the returned links work from any device
- * (the "normal" links are locked to the API server's IP and fail).
+ * Working free-tier params (from RapidAPI curl):
+ *   /v2/video/details?videoId={id}&urlAccess=normal&videos=auto&audios=auto
+ *
+ * videos.items are VIDEO-ONLY (hasAudio:false); audios.items holds the
+ * separate audio track. The UI muxes them with ffmpeg.wasm.
  */
 
 const RAPIDAPI_KEY = import.meta.env.VITE_RAPIDAPI_KEY;
@@ -27,7 +30,7 @@ const bytesToSize = (bytes) => {
   return `${v.toFixed(1)} ${units[i]}`;
 };
 
-// Lower rank = more compatible codec. AV1 (av01) fails on many players, so we drop it.
+// Lower = more compatible codec. AV1 (av01) fails in many players -> drop it.
 const codecRank = (mimeType = '') => {
   if (/avc1/i.test(mimeType)) return 0;   // H.264 — plays everywhere
   if (/vp9/i.test(mimeType))  return 1;   // VP9 — widely supported
@@ -35,11 +38,10 @@ const codecRank = (mimeType = '') => {
   return 3;
 };
 
-const heightOf = (q) => { const m = String(q).match(/(\d+)p/); return m ? Number(m[1]) : 0; };
+const heightOf = (q) => { const m = String(q).match(/(\d+)p/i); return m ? Number(m[1]) : 0; };
 
 function buildFormats(videos) {
-  // Keep only real, downloadable mp4 entries, then pick the most
-  // compatible stream for each resolution (one button per quality).
+  // One clean button per resolution, preferring the most compatible codec.
   const best = new Map();
   for (const v of videos) {
     if (!v.url || v.extension !== 'mp4') continue;
@@ -52,7 +54,7 @@ function buildFormats(videos) {
         url: v.url,
         quality,
         type: 'MP4',
-        size: bytesToSize(v.size),
+        size: v.sizeText || bytesToSize(v.size),
         height: v.height || heightOf(quality),
         _rank: rank,
         _size: v.size || 0,
@@ -65,9 +67,8 @@ function buildFormats(videos) {
 function pickAudio(audios) {
   if (!Array.isArray(audios) || audios.length === 0) return null;
   const isOriginal = (a) => /acont%3Doriginal|acont=original/i.test(a.url || '');
-  // AAC (m4a) muxes into MP4 cleanly; Opus (weba) needs a re-encode.
   const m4a = audios.filter((a) => a.extension === 'm4a' && a.url);
-  const pool = (m4a.length ? m4a : audios.filter((a) => a.url));
+  const pool = m4a.length ? m4a : audios.filter((a) => a.url);
   const original = pool.filter(isOriginal);
   const chosen = (original.length ? original : pool)
     .slice()
@@ -81,20 +82,17 @@ export async function getVideoDetails(videoId) {
     throw new Error("The downloader isn't set up yet. Please add your key and redeploy.");
   }
 
-  // urlAccess=proxy => links are not locked to one IP, so they actually download.
+  // EXACT working free-tier parameters (urlAccess=normal, not proxy).
   const url =
     `https://${RAPIDAPI_HOST}/v2/video/details` +
     `?videoId=${encodeURIComponent(videoId)}` +
-    `&urlAccess=proxy&videos=auto&audios=auto`;
+    `&urlAccess=normal&videos=auto&audios=auto`;
 
   let response;
   try {
     response = await fetch(url, {
       method: 'GET',
-      headers: {
-        'X-RapidAPI-Key': RAPIDAPI_KEY,
-        'X-RapidAPI-Host': RAPIDAPI_HOST,
-      },
+      headers: { 'X-RapidAPI-Key': RAPIDAPI_KEY, 'X-RapidAPI-Host': RAPIDAPI_HOST },
     });
   } catch {
     throw new Error("We couldn't reach the video service. Please check your connection and try again.");
@@ -102,9 +100,12 @@ export async function getVideoDetails(videoId) {
 
   let data = null;
   try { data = await response.json(); } catch { /* not JSON */ }
+  console.log('Raw API response:', data);
 
   if (!response.ok || !data || data.errorId !== 'Success') {
-    throw new Error("We couldn't open this video. It may be private, age‑restricted, or not available in your area. Please try a different one.");
+    throw new Error(
+      "We couldn't open this video. It may be private, age‑restricted, or not available in your area. Please try a different one."
+    );
   }
 
   const title = data.title || 'YouTube Video';
@@ -119,6 +120,5 @@ export async function getVideoDetails(videoId) {
   }
 
   const audio = pickAudio((data.audios && data.audios.items) || []);
-
   return { title, thumbnail, formats, audioUrl: audio ? audio.url : null, audioExt: audio ? audio.ext : null };
 }
