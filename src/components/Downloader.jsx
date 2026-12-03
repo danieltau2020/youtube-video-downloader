@@ -2,9 +2,50 @@ import React, { useState } from 'react';
 import { extractVideoId, getVideoDetails } from '../services/youtubeApi';
 import './Downloader.css';
 
+/* ---------- ffmpeg.wasm loader (lazy, cached) ---------- */
+let ffmpegPromise = null;
+function loadFFmpeg() {
+  if (ffmpegPromise) return ffmpegPromise;
+  ffmpegPromise = (async () => {
+    if (!window.FFmpegWASM || !window.FFmpegUtil) {
+      throw new Error('ffmpeg not available');
+    }
+    const { FFmpeg } = window.FFmpegWASM;
+    const { toBlobURL } = window.FFmpegUtil;
+    const ff = new FFmpeg();
+    const baseURL = 'https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd';
+    await ff.load({
+      coreURL: await toBlobURL(`${baseURL}/ffmpeg-core.js`, 'text/javascript'),
+      wasmURL: await toBlobURL(`${baseURL}/ffmpeg-core.wasm`, 'application/wasm'),
+    });
+    return ff;
+  })();
+  return ffmpegPromise;
+}
+
 function sanitizeName(s) {
   if (!s) return '';
   return s.replace(/[\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
+}
+
+/** Fetch stream bytes through our same-origin proxy (googlevideo blocks CORS). */
+async function fetchViaProxy(srcUrl) {
+  const res = await fetch(`/download?url=${encodeURIComponent(srcUrl)}&name=raw.bin`);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.hint || body.error || 'Stream fetch failed');
+  }
+  return res.blob();
+}
+
+function triggerBlobDownload(blob, fileName) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
 }
 
 function Downloader() {
@@ -12,14 +53,13 @@ function Downloader() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [status, setStatus] = useState('');
   const [videoData, setVideoData] = useState(null);
-  const [downloadingIndex, setDownloadingIndex] = useState(null);
+  const [busyIndex, setBusyIndex] = useState(null);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    setError('');
-    setNotice('');
-    setVideoData(null);
+    setError(''); setNotice(''); setStatus(''); setVideoData(null);
     const videoId = extractVideoId(url);
     if (!videoId) { setError('Please enter a valid YouTube URL'); return; }
     setLoading(true);
@@ -39,46 +79,70 @@ function Downloader() {
       setError("Couldn't start this download. Please try another quality.");
       return;
     }
-    setError('');
-    setNotice('');
-    setDownloadingIndex(index);
+    setError(''); setNotice('');
+    setBusyIndex(index);
 
-    const ext = (format.type || 'mp4').toLowerCase();
-    const fileName = `${sanitizeName(videoData?.title) || extractVideoId(url) || 'youtube-video'}.${ext}`;
-    const proxyHref = `/download?url=${encodeURIComponent(format.url)}&name=${encodeURIComponent(fileName)}`;
+    const fileName = `${sanitizeName(videoData?.title) || extractVideoId(url) || 'youtube-video'}.mp4`;
 
     try {
-      // Ask the proxy if it's alive. On Vite (no functions) this returns text/html,
-      // so we know to fall back to the direct link instead of saving a fake file.
-      const check = await fetch(proxyHref, { method: 'HEAD' });
-      const ct = (check.headers.get('content-type') || '').toLowerCase();
-      const proxyAlive = check.ok && !ct.includes('text/html');
+      // 1) Get video bytes (always) and audio bytes (if present) via proxy
+      setStatus('Downloading video…');
+      const videoBlob = await fetchViaProxy(format.url);
 
-      const a = document.createElement('a');
-      if (proxyAlive) {
-        a.href = proxyHref;          // clean filename via our own header
-      } else {
-        a.href = format.url;         // fallback: real video, source filename
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        setNotice(
-          'Saved with the source filename. Run with "netlify dev" or deploy to Netlify ' +
-          'to download with the clean title name.'
-        );
+      let audioBlob = null;
+      if (videoData.audioUrl) {
+        setStatus('Downloading audio…');
+        try { audioBlob = await fetchViaProxy(videoData.audioUrl); }
+        catch { audioBlob = null; }
       }
-      a.download = fileName;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+
+      // 2) No audio track at all → just save the video
+      if (!audioBlob) {
+        setStatus('');
+        triggerBlobDownload(videoBlob, fileName);
+        setNotice('This video has no separate audio track, so it was saved as video-only.');
+        return;
+      }
+
+      // 3) Mux video + audio losslessly with ffmpeg.wasm
+      setStatus('Preparing ffmpeg…');
+      const ff = await loadFFmpeg();
+      setStatus('Merging video + audio…');
+
+      await ff.writeFile('in.mp4', new Uint8Array(await videoBlob.arrayBuffer()));
+      await ff.writeFile('in.m4a', new Uint8Array(await audioBlob.arrayBuffer()));
+      await ff.exec([
+        '-i', 'in.mp4',
+        '-i', 'in.m4a',
+        '-c', 'copy',
+        '-movflags', '+faststart',
+        'out.mp4',
+      ]);
+      const out = await ff.readFile('out.mp4');
+      await ff.deleteFile('in.mp4');
+      await ff.deleteFile('in.m4a');
+      await ff.deleteFile('out.mp4');
+
+      setStatus('');
+      triggerBlobDownload(new Blob([out], { type: 'video/mp4' }), fileName);
     } catch (err) {
       console.error('Download error:', err);
-      setError(err.message || "Couldn't download this video. Please try again.");
+      // Fallback: save video-only through the proxy link
+      try {
+        const a = document.createElement('a');
+        a.href = `/download?url=${encodeURIComponent(format.url)}&name=${encodeURIComponent(fileName)}`;
+        a.download = fileName;
+        document.body.appendChild(a); a.click(); a.remove();
+        setNotice('Couldn’t add audio automatically, so the video was saved without sound. Please try again.');
+      } catch {
+        setError(err.message || "Couldn't download this video. Please try again.");
+      }
     } finally {
-      setDownloadingIndex(null);
+      setBusyIndex(null);
     }
   };
 
-  const handleClear = () => { setUrl(''); setError(''); setNotice(''); setVideoData(null); };
+  const handleClear = () => { setUrl(''); setError(''); setNotice(''); setStatus(''); setVideoData(null); };
 
   return (
     <div className="downloader-card">
@@ -114,7 +178,6 @@ function Downloader() {
             <span className="error-icon">❌</span><span>{error}</span>
           </div>
         )}
-
         {notice && (
           <div className="notice-message">
             <span className="notice-icon">ℹ️</span><span>{notice}</span>
@@ -130,19 +193,20 @@ function Downloader() {
               />
               <h3 className="video-title">{videoData.title}</h3>
               <p className="download-warning">⚠️ Download immediately — links expire quickly</p>
+              {status && <p className="status-line">{status}</p>}
             </div>
 
             <div className="formats-section">
-              <h4 className="formats-title">Select Quality to Download:</h4>
+              <h4 className="formats-title">Select Quality to Download (audio auto‑merged):</h4>
               <div className="formats-grid">
                 {videoData.formats.map((format, index) => (
                   <button
                     key={index} type="button" className="format-btn"
-                    disabled={downloadingIndex !== null}
+                    disabled={busyIndex !== null}
                     onClick={() => handleDownload(format, index)}
                   >
-                    {downloadingIndex === index ? (
-                      <span className="format-loading">Preparing…</span>
+                    {busyIndex === index ? (
+                      <span className="format-loading">Working…</span>
                     ) : (
                       <>
                         <span className="format-quality">{format.quality}</span>

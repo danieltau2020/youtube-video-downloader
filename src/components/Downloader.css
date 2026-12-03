@@ -319,6 +319,13 @@
   display: inline-block;
 }
 
+.status-line {
+  margin-top: 0.5rem;
+  font-size: 0.9rem;
+  color: #2a5298;
+  font-weight: 600;
+}
+
 @media (max-width: 600px) {
   .downloader-card {
     padding: 1.5rem;
