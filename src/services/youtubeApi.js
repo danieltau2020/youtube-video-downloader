@@ -1,12 +1,11 @@
 /**
  * YouTube Video Downloader API Service
  * API: youtube-video-fast-downloader-24-7.p.rapidapi.com
- * Endpoint (path param): GET /download_video/{videoId}?return_available_quality=true
  *
- * This API returns MUXED (video+audio) links that are NOT ip-locked, so they
- * download reliably through our Netlify Function on free static hosting.
- * Its links are keyed under names like "File" / "Reserved File" — we must
- * keep those URLs and only use the key for labelling.
+ * The API returns download URLs under keys like "File" / "Reserved File"
+ * (no quality labels), but the SAME response contains an `availableQuality`
+ * list mapping itag ids -> real quality + size. Each URL carries `itag=`.
+ * We match them, label properly, and drop duplicate qualities.
  */
 
 const RAPIDAPI_KEY = import.meta.env.VITE_RAPIDAPI_KEY;
@@ -51,97 +50,39 @@ const bytesToSize = (bytes) => {
   return `${v.toFixed(1)} ${units[i]}`;
 };
 
-// Keys that are meaningless as a *label* (but their URLs must still be kept!).
-const LABEL_NOISE = new Set([
-  'file', 'reserved file', 'url', 'link', 'downloadurl', 'dlink', 'videourl',
-  'video', 'audio', 'data', 'contents', 'formats', 'qualities', 'links',
-  'result', 'results', 'item', 'items', '0', '1', '2', '3', '4', '5',
-]);
-
-const codecFrom = (mimeOrUrl) => {
-  const s = String(mimeOrUrl || '').toLowerCase();
-  if (/avc1|h264|video\/mp4/.test(s)) return 'H.264';
-  if (/vp9|vp8|webm/.test(s)) return 'VP9';
-  if (/av01|av1/.test(s)) return 'AV1';
-  return '';
-};
-
-/* ---- 1. collect every playable URL (never filtered by key name) ---- */
-function collectRawUrls(node, acc, depth = 0, key = '') {
-  if (node == null || depth > 16) return;
-  if (typeof node === 'string') {
-    if (isPlayableUrl(node)) acc.push({ url: node, key, obj: null });
+/* ---- build itag -> {quality, size, mime} from availableQuality ---- */
+function findQualityIndex(node, map, depth = 0) {
+  if (node == null || depth > 12) return;
+  if (Array.isArray(node)) {
+    // an array of {id, type, quality, size...} = the availableQuality list
+    if (node.length && node[0] && typeof node[0] === 'object' && 'type' in node[0] && ('quality' in node[0] || node[0].type === 'audio')) {
+      for (const q of node) {
+        if (q.type === 'video' && q.id != null && q.quality) {
+          map.set(Number(q.id), { quality: q.quality, size: q.size || null, mime: q.mime || '' });
+        }
+      }
+    }
+    node.forEach((n) => findQualityIndex(n, map, depth + 1));
     return;
   }
-  if (Array.isArray(node)) { node.forEach((n) => collectRawUrls(n, acc, depth + 1, key)); return; }
+  if (typeof node === 'object') {
+    if (node.availableQuality && Array.isArray(node.availableQuality)) findQualityIndex(node.availableQuality, map, depth + 1);
+    for (const v of Object.values(node)) findQualityIndex(v, map, depth + 1);
+  }
+}
+
+/* ---- collect every playable URL anywhere in the response ---- */
+function collectRawUrls(node, acc, depth = 0) {
+  if (node == null || depth > 16) return;
+  if (typeof node === 'string') { if (isPlayableUrl(node)) acc.push(node); return; }
+  if (Array.isArray(node)) { node.forEach((n) => collectRawUrls(n, acc, depth + 1)); return; }
   if (typeof node === 'object') {
     const direct = node.url || node.link || node.downloadUrl || node.dlink || node.videoUrl;
-    if (isPlayableUrl(direct)) acc.push({ url: direct, key, obj: node });
-    for (const [k, v] of Object.entries(node)) {
-      if (['url', 'link', 'downloadUrl', 'dlink', 'videoUrl'].includes(k)) continue;
-      collectRawUrls(v, acc, depth + 1, k);
-    }
+    if (isPlayableUrl(direct)) acc.push(direct);
+    for (const v of Object.values(node)) collectRawUrls(v, acc, depth + 1);
   }
 }
 
-/* ---- 2. collect quality metadata (any array of {label,url} / {itag,url}) ---- */
-function collectQualityMeta(node, byUrl, byItag, depth = 0) {
-  if (node == null || depth > 16) return;
-  if (Array.isArray(node)) { node.forEach((n) => collectQualityMeta(n, byUrl, byItag, depth + 1)); return; }
-  if (typeof node === 'object') {
-    const url = node.url || node.link || node.downloadUrl || node.dlink;
-    const label = node.quality || node.qualityLabel || node.label || node.resolution;
-    const itag = node.itag != null ? Number(node.itag) : (isPlayableUrl(url) ? getItag(url) : null);
-    const hasMeta = label || node.height || node.size || node.contentLength || node.sizeText;
-    if (isPlayableUrl(url) && hasMeta) {
-      const rec = {
-        quality: label || (node.height ? `${node.height}p` : null),
-        size: node.size || node.contentLength || node.sizeText || null,
-        mime: node.mimeType || node.mime || '',
-        height: node.height || heightOfRes(label || ''),
-      };
-      byUrl.set(url, rec);
-      if (itag != null && !byItag.has(itag)) byItag.set(itag, rec);
-    }
-    for (const v of Object.values(node)) collectQualityMeta(v, byUrl, byItag, depth + 1);
-  }
-}
-
-/* ---- 3. resolve a clean format entry for one URL ---- */
-function resolveFormat(raw, byUrl, byItag) {
-  const itag = raw.obj?.itag != null ? Number(raw.obj.itag) : getItag(raw.url);
-  const meta = byUrl.get(raw.url) || (itag != null ? byItag.get(itag) : null) || null;
-  const obj = raw.obj || {};
-
-  let res =
-    meta?.quality ||
-    obj.qualityLabel || obj.quality || obj.label || obj.resolution ||
-    (obj.height ? `${obj.height}p` : null) ||
-    (meta?.height ? `${meta.height}p` : null) ||
-    (itag != null && ITAG_MAP[itag] ? ITAG_MAP[itag].res : null);
-
-  // meaningful parent key (e.g. "720p") beats a generic one ("File")
-  const keyIsMeaningful = raw.key && !LABEL_NOISE.has(raw.key.toLowerCase()) && /\d+p/i.test(raw.key);
-  if (!res && keyIsMeaningful) res = raw.key;
-
-  const codec = codecFrom(meta?.mime || obj.mimeType || obj.mime || raw.url);
-  if (!res) res = codec ? `HD · ${codec}` : 'HD';
-
-  let container = null;
-  const mime = meta?.mime || obj.mimeType || obj.mime || '';
-  const m = String(mime).match(/video\/([a-z0-9]+)/i);
-  if (m) container = m[1].toUpperCase();
-  else if (itag != null && ITAG_MAP[itag]) container = ITAG_MAP[itag].container;
-  else if (/\.webm/i.test(raw.url)) container = 'WEBM';
-  else container = 'MP4';
-
-  const sizeRaw = meta?.size || obj.contentLength || obj.size || obj.filesize || obj.sizeText;
-  const size = sizeRaw ? (typeof sizeRaw === 'string' ? sizeRaw : bytesToSize(sizeRaw)) : 'Unknown';
-
-  return { url: raw.url, quality: res, type: container, size, height: heightOfRes(res) };
-}
-
-/* ---- 4. title (fields first, then oEmbed) ---- */
 function deepFindTitle(node, depth = 0) {
   if (node == null || depth > 12) return null;
   if (Array.isArray(node)) { for (const v of node) { const t = deepFindTitle(v, depth + 1); if (t) return t; } return null; }
@@ -196,34 +137,59 @@ export async function getVideoDetails(videoId) {
     if (res.data) lastData = res.data;
     if (!res.ok) continue;
 
-    const raws = [];
-    collectRawUrls(res.data, raws);
-    if (raws.length === 0) continue;
+    const rawUrls = [];
+    collectRawUrls(res.data, rawUrls);
+    if (rawUrls.length === 0) continue;
 
-    const byUrl = new Map();
-    const byItag = new Map();
-    collectQualityMeta(res.data, byUrl, byItag);
+    const qualityIndex = new Map();
+    findQualityIndex(res.data, qualityIndex);
 
-    const seen = new Set();
-    const formats = [];
-    for (const raw of raws) {
-      if (seen.has(raw.url)) continue;
-      seen.add(raw.url);
-      formats.push(resolveFormat(raw, byUrl, byItag));
+    // Build one entry per URL, labelled from availableQuality via itag
+    const byQuality = new Map(); // key: "360p|MP4" -> format (first wins)
+    for (const url of rawUrls) {
+      const itag = getItag(url);
+      const meta = itag != null ? qualityIndex.get(itag) : null;
+      const fallback = itag != null ? ITAG_MAP[itag] : null;
+
+      const quality = meta?.quality || fallback?.res || 'HD';
+      const mime = meta?.mime || '';
+      const type = /webm/i.test(mime) || /\.webm/i.test(url)
+        ? 'WEBM'
+        : (/mp4/i.test(mime) || fallback?.container === 'MP4' ? 'MP4' : 'MP4');
+      const size = meta?.size ? bytesToSize(meta.size) : 'Unknown';
+
+      const key = `${quality}|${type}`;
+      if (!byQuality.has(key)) {
+        byQuality.set(key, { url, quality, type, size, height: heightOfRes(quality) });
+      }
     }
 
-    // highest resolution first; keep codec info when resolution is unknown
+    let formats = Array.from(byQuality.values());
     formats.sort((a, b) => b.height - a.height);
 
+    // If nothing matched metadata (all "HD"), rank by order and label plainly
+    if (formats.every((f) => f.quality === 'HD')) {
+      const tiers = ['Best quality', 'High quality', 'Medium quality', 'Low quality'];
+      formats.forEach((f, i) => { f.quality = tiers[Math.min(i, tiers.length - 1)]; });
+    }
+
     const d = res.data || {};
-    let title = d.title || d.videoDetails?.title || d.data?.title || deepFindTitle(d) || null;
-    if (!title) title = await fetchTitleFromOEmbed(videoId);
-    const thumbnail =
-      d.thumbnail ||
+
+    // thumbnail may be a string OR an array of {url,width,height}
+    let thumbnail =
+      (typeof d.thumbnail === 'string' && d.thumbnail) ||
+      (Array.isArray(d.thumbnail) && d.thumbnail.length
+        ? d.thumbnail[d.thumbnail.length - 1].url
+        : null) ||
       d.videoDetails?.thumbnail?.thumbnails?.slice(-1)[0]?.url ||
       `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`;
 
-    return { title: title || 'YouTube Video', thumbnail, formats };
+    let title = d.title || deepFindTitle(d) || null;
+    if (!title) title = await fetchTitleFromOEmbed(videoId);
+
+    if (formats.length > 0) {
+      return { title: title || 'YouTube Video', thumbnail, formats };
+    }
   }
 
   const apiMsg = lastData && (lastData.message || lastData.msg || lastData.error);
