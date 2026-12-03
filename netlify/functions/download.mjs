@@ -1,7 +1,6 @@
-// Netlify Function: proxies a stream URL as a real video with a clean filename.
-// - HEAD requests short-circuit (cheap proxy-availability check).
-// - GET requests peek the first bytes to verify it's a real video (not an HTML error page),
-//   then STREAM the rest (no full buffering, avoids timeouts).
+// Streams a video/audio part through our own origin so the browser can
+// save it with the real title as the filename. On any problem we return a
+// plain, friendly page (never a raw error code).
 
 const sanitize = (s) =>
   (s || 'video.mp4')
@@ -13,19 +12,23 @@ const sanitize = (s) =>
 
 const isVideoSignature = (bytes) => {
   if (!bytes || bytes.length < 4) return false;
-  // MP4: ASCII "ftyp" within the first 16 bytes
   for (let i = 0; i < Math.min(bytes.length - 3, 16); i++) {
-    if (bytes[i] === 0x66 && bytes[i+1] === 0x74 && bytes[i+2] === 0x79 && bytes[i+3] === 0x70) return true;
+    if (bytes[i] === 0x66 && bytes[i+1] === 0x74 && bytes[i+2] === 0x79 && bytes[i+3] === 0x70) return true; // ftyp
   }
-  // WebM: EBML header at offset 0
-  return bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3;
+  return bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3; // EBML
 };
 
-const concat = (a, b) => {
-  const out = new Uint8Array(a.length + b.length);
-  out.set(a, 0); out.set(b, a.length);
-  return out;
-};
+const concat = (a, b) => { const o = new Uint8Array(a.length + b.length); o.set(a, 0); o.set(b, a.length); return o; };
+
+const friendlyPage = (message) =>
+  new Response(
+    `<!doctype html><html><head><meta charset="utf-8"><title>Download</title>` +
+    `<style>body{font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#f3f4f6;color:#1f2937}` +
+    `.box{max-width:420px;padding:2rem;text-align:center;background:#fff;border-radius:14px;box-shadow:0 10px 30px rgba(0,0,0,.08)}` +
+    `.box h2{margin:0 0 .6rem;font-size:1.2rem}.box p{margin:0;color:#4b5563;line-height:1.5}</style></head>` +
+    `<body><div class="box"><h2>😕 ${message}</h2><p>Please try again in a moment, or pick a smaller size.</p></div></body></html>`,
+    { status: 502, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+  );
 
 export default async (request) => {
   const { searchParams } = new URL(request.url);
@@ -33,44 +36,33 @@ export default async (request) => {
   const rawName = searchParams.get('name');
 
   if (!src || !/^https?:\/\//i.test(src)) {
-    return new Response('Missing or invalid "url" parameter', { status: 400 });
+    return friendlyPage("This download couldn't start.");
   }
 
   const name = sanitize(rawName);
   const asciiName = name.replace(/[^\x20-\x7E]/g, '');
-  const isMp4 = /\.mp4$/i.test(name);
-  const disposition =
-    `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+  const disposition = `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(name)}`;
 
-  // HEAD: used by the client to ask "is the proxy alive?" without downloading.
+  // Cheap "is the helper alive?" check used by the app.
   if (request.method === 'HEAD') {
     return new Response(null, {
       status: 200,
-      headers: {
-        'Content-Type': isMp4 ? 'video/mp4' : 'video/webm',
-        'Content-Disposition': disposition,
-        'Access-Control-Allow-Origin': '*',
-      },
+      headers: { 'Content-Type': 'video/mp4', 'Content-Disposition': disposition, 'Access-Control-Allow-Origin': '*' },
     });
   }
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 24000); // stay under the function limit
+
   try {
     const upstream = await fetch(src, {
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Referer': 'https://www.youtube.com/',
-        'Origin': 'https://www.youtube.com',
-      },
+      signal: controller.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0', 'Referer': 'https://www.youtube.com/', 'Origin': 'https://www.youtube.com' },
       redirect: 'follow',
     });
 
-    if (!upstream.ok || !upstream.body) {
-      return new Response(JSON.stringify({ error: 'Upstream fetch failed', status: upstream.status }),
-        { status: 502, headers: { 'Content-Type': 'application/json' } });
-    }
+    if (!upstream.ok || !upstream.body) return friendlyPage("This video isn't available to download right now.");
 
-    // Peek the first bytes to confirm it's actually a video.
     const reader = upstream.body.getReader();
     let peek = new Uint8Array(0);
     while (peek.length < 16) {
@@ -78,47 +70,29 @@ export default async (request) => {
       if (done) break;
       peek = concat(peek, value);
     }
+    if (!isVideoSignature(peek)) return friendlyPage("We couldn't get a clean copy of this video.");
 
-    if (!isVideoSignature(peek)) {
-      const preview = new TextDecoder().decode(peek.slice(0, 160));
-      return new Response(
-        JSON.stringify({
-          error: 'Download link returned invalid content',
-          hint: 'The link may have expired. Please try again with a fresh video.',
-          preview,
-        }),
-        { status: 502, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-
-    // Real video → stream it through (peeked bytes + the rest).
     const stream = new ReadableStream({
-      async start(controller) {
-        controller.enqueue(peek);
-        try {
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            controller.enqueue(value);
-          }
-          controller.close();
-        } catch (e) {
-          controller.error(e);
-        }
+      async start(c) {
+        c.enqueue(peek);
+        try { for (;;) { const { done, value } = await reader.read(); if (done) break; c.enqueue(value); } c.close(); }
+        catch (e) { c.error(e); }
+        finally { clearTimeout(timer); }
       },
     });
 
     return new Response(stream, {
       status: 200,
       headers: {
-        'Content-Type': upstream.headers.get('Content-Type') || (isMp4 ? 'video/mp4' : 'video/webm'),
+        'Content-Type': upstream.headers.get('Content-Type') || 'video/mp4',
         'Content-Disposition': disposition,
         'Cache-Control': 'no-store',
         'Access-Control-Allow-Origin': '*',
       },
     });
-  } catch (err) {
-    return new Response(JSON.stringify({ error: 'Download proxy error', message: err.message }),
-      { status: 500, headers: { 'Content-Type': 'application/json' } });
+  } catch {
+    return friendlyPage("This download took too long. Please try a smaller size.");
+  } finally {
+    clearTimeout(timer);
   }
 };

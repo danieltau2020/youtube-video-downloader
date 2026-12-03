@@ -2,39 +2,33 @@ import React, { useState } from 'react';
 import { extractVideoId, getVideoDetails } from '../services/youtubeApi';
 import './Downloader.css';
 
-/* ---------- ffmpeg.wasm loader (lazy, cached) ---------- */
+function sanitizeName(s) {
+  if (!s) return '';
+  return s.replace(/[\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
+}
+
+/* ffmpeg.wasm loader (cached) */
 let ffmpegPromise = null;
 function loadFFmpeg() {
   if (ffmpegPromise) return ffmpegPromise;
   ffmpegPromise = (async () => {
-    if (!window.FFmpegWASM || !window.FFmpegUtil) {
-      throw new Error('ffmpeg not available');
-    }
+    if (!window.FFmpegWASM || !window.FFmpegUtil) throw new Error('tool not ready');
     const { FFmpeg } = window.FFmpegWASM;
     const { toBlobURL } = window.FFmpegUtil;
     const ff = new FFmpeg();
-    const baseURL = 'https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd';
+    const base = 'https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd';
     await ff.load({
-      coreURL: await toBlobURL(`${baseURL}/ffmpeg-core.js`, 'text/javascript'),
-      wasmURL: await toBlobURL(`${baseURL}/ffmpeg-core.wasm`, 'application/wasm'),
+      coreURL: await toBlobURL(`${base}/ffmpeg-core.js`, 'text/javascript'),
+      wasmURL: await toBlobURL(`${base}/ffmpeg-core.wasm`, 'application/wasm'),
     });
     return ff;
   })();
   return ffmpegPromise;
 }
 
-function sanitizeName(s) {
-  if (!s) return '';
-  return s.replace(/[\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
-}
-
-/** Fetch stream bytes through our same-origin proxy (googlevideo blocks CORS). */
 async function fetchViaProxy(srcUrl) {
   const res = await fetch(`/download?url=${encodeURIComponent(srcUrl)}&name=raw.bin`);
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error(body.hint || body.error || 'Stream fetch failed');
-  }
+  if (!res.ok) throw new Error('proxy failed');
   return res.blob();
 }
 
@@ -61,82 +55,62 @@ function Downloader() {
     e.preventDefault();
     setError(''); setNotice(''); setStatus(''); setVideoData(null);
     const videoId = extractVideoId(url);
-    if (!videoId) { setError('Please enter a valid YouTube URL'); return; }
+    if (!videoId) { setError('That doesn’t look like a YouTube link. Please paste a full video URL.'); return; }
     setLoading(true);
     try {
       const data = await getVideoDetails(videoId);
       setVideoData(data);
     } catch (err) {
-      console.error('Fetch error:', err);
-      setError(err.message || 'Something went wrong. Please try again.');
+      setError(err.message || "We couldn't load that video. Please try again.");
     } finally {
       setLoading(false);
     }
   };
 
   const handleDownload = async (format, index) => {
-    if (!format || !format.url) {
-      setError("Couldn't start this download. Please try another quality.");
-      return;
-    }
-    setError(''); setNotice('');
-    setBusyIndex(index);
+    if (!format || !format.url) { setError("We couldn't start that download. Please try again."); return; }
+    setError(''); setNotice(''); setBusyIndex(index);
 
-    const fileName = `${sanitizeName(videoData?.title) || extractVideoId(url) || 'youtube-video'}.mp4`;
+    const fileName = `${sanitizeName(videoData?.title) || 'youtube-video'}.mp4`;
 
     try {
-      // 1) Get video bytes (always) and audio bytes (if present) via proxy
-      setStatus('Downloading video…');
+      setStatus('Getting your video…');
       const videoBlob = await fetchViaProxy(format.url);
 
       let audioBlob = null;
       if (videoData.audioUrl) {
-        setStatus('Downloading audio…');
-        try { audioBlob = await fetchViaProxy(videoData.audioUrl); }
-        catch { audioBlob = null; }
+        setStatus('Adding the sound…');
+        try { audioBlob = await fetchViaProxy(videoData.audioUrl); } catch { audioBlob = null; }
       }
 
-      // 2) No audio track at all → just save the video
       if (!audioBlob) {
         setStatus('');
         triggerBlobDownload(videoBlob, fileName);
-        setNotice('This video has no separate audio track, so it was saved as video-only.');
+        setNotice("We couldn't add the sound this time, so the video was saved without it. Please try again.");
         return;
       }
 
-      // 3) Mux video + audio losslessly with ffmpeg.wasm
-      setStatus('Preparing ffmpeg…');
+      setStatus('Putting it together…');
       const ff = await loadFFmpeg();
-      setStatus('Merging video + audio…');
-
       await ff.writeFile('in.mp4', new Uint8Array(await videoBlob.arrayBuffer()));
-      await ff.writeFile('in.m4a', new Uint8Array(await audioBlob.arrayBuffer()));
-      await ff.exec([
-        '-i', 'in.mp4',
-        '-i', 'in.m4a',
-        '-c', 'copy',
-        '-movflags', '+faststart',
-        'out.mp4',
-      ]);
+      await ff.writeFile('in.' + (videoData.audioExt || 'm4a'), new Uint8Array(await audioBlob.arrayBuffer()));
+
+      const args = videoData.audioExt === 'weba'
+        ? ['-i', 'in.mp4', '-i', 'in.weba', '-c:v', 'copy', '-c:a', 'aac', '-movflags', '+faststart', 'out.mp4']
+        : ['-i', 'in.mp4', '-i', 'in.m4a', '-c', 'copy', '-movflags', '+faststart', 'out.mp4'];
+
+      await ff.exec(args);
       const out = await ff.readFile('out.mp4');
       await ff.deleteFile('in.mp4');
-      await ff.deleteFile('in.m4a');
+      await ff.deleteFile('in.' + (videoData.audioExt || 'm4a'));
       await ff.deleteFile('out.mp4');
 
       setStatus('');
       triggerBlobDownload(new Blob([out], { type: 'video/mp4' }), fileName);
     } catch (err) {
-      console.error('Download error:', err);
-      // Fallback: save video-only through the proxy link
-      try {
-        const a = document.createElement('a');
-        a.href = `/download?url=${encodeURIComponent(format.url)}&name=${encodeURIComponent(fileName)}`;
-        a.download = fileName;
-        document.body.appendChild(a); a.click(); a.remove();
-        setNotice('Couldn’t add audio automatically, so the video was saved without sound. Please try again.');
-      } catch {
-        setError(err.message || "Couldn't download this video. Please try again.");
-      }
+      console.error(err);
+      setStatus('');
+      setError("We couldn't finish this download. Please try again, or pick a smaller size.");
     } finally {
       setBusyIndex(null);
     }
@@ -162,7 +136,7 @@ function Downloader() {
             )}
           </div>
           <button type="submit" className="convert-btn" disabled={loading || !url.trim()}>
-            {loading ? (<><span className="spinner" />Fetching...</>) : (
+            {loading ? (<><span className="spinner" />Loading...</>) : (
               <>
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
                   <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 14.5v-9l6 4.5-6 4.5z" />
@@ -173,16 +147,8 @@ function Downloader() {
           </button>
         </div>
 
-        {error && (
-          <div className="error-message">
-            <span className="error-icon">❌</span><span>{error}</span>
-          </div>
-        )}
-        {notice && (
-          <div className="notice-message">
-            <span className="notice-icon">ℹ️</span><span>{notice}</span>
-          </div>
-        )}
+        {error && <div className="error-message"><span className="error-icon">❌</span><span>{error}</span></div>}
+        {notice && <div className="notice-message"><span className="notice-icon">ℹ️</span><span>{notice}</span></div>}
 
         {videoData && (
           <div className="result-card">
@@ -192,12 +158,12 @@ function Downloader() {
                 onError={(e) => { e.target.src = `https://img.youtube.com/vi/${extractVideoId(url)}/hqdefault.jpg`; }}
               />
               <h3 className="video-title">{videoData.title}</h3>
-              <p className="download-warning">⚠️ Download immediately — links expire quickly</p>
+              <p className="download-warning">👉 Please download right away — these links stop working after a short while.</p>
               {status && <p className="status-line">{status}</p>}
             </div>
 
             <div className="formats-section">
-              <h4 className="formats-title">Select Quality to Download (audio auto‑merged):</h4>
+              <h4 className="formats-title">Choose a size to download:</h4>
               <div className="formats-grid">
                 {videoData.formats.map((format, index) => (
                   <button
@@ -211,9 +177,7 @@ function Downloader() {
                       <>
                         <span className="format-quality">{format.quality}</span>
                         <span className="format-type">{format.type}</span>
-                        {format.size !== 'Unknown' && (
-                          <span className="format-size">{format.size}</span>
-                        )}
+                        {format.size !== 'Unknown' && <span className="format-size">{format.size}</span>}
                       </>
                     )}
                   </button>
@@ -221,9 +185,7 @@ function Downloader() {
               </div>
             </div>
 
-            <button type="button" className="reset-btn" onClick={handleClear}>
-              Download Another Video
-            </button>
+            <button type="button" className="reset-btn" onClick={handleClear}>Download Another Video</button>
           </div>
         )}
       </form>
