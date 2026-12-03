@@ -1,15 +1,13 @@
 /**
  * YouTube Video Downloader API Service
  * API: youtube-media-downloader.p.rapidapi.com
- * Working free-tier endpoint (from the RapidAPI curl):
- *   GET /v2/video/details?videoId={id}&urlAccess=proxy&videos=auto&audios=auto
+ * Endpoint (from RapidAPI curl):
+ *   /v2/video/details?videoId={id}&urlAccess=normal&videos=auto&audios=auto
  *
- * IMPORTANT: urlAccess=proxy makes the returned links fetchable from our
- * Netlify Function. urlAccess=normal returns googlevideo links that are
- * locked to the scraper's IP and fail mid-download.
- *
- * videos.items are VIDEO-ONLY (hasAudio:false); audios.items holds the
- * separate audio track. The UI muxes them with ffmpeg.wasm.
+ * Reality from the response JSON:
+ *   - videos.items are VIDEO-ONLY (hasAudio:false)
+ *   - the real audio is a separate track in audios.items (pick acont=original)
+ *   The UI muxes them together with ffmpeg.wasm.
  */
 
 const RAPIDAPI_KEY = import.meta.env.VITE_RAPIDAPI_KEY;
@@ -34,17 +32,17 @@ const bytesToSize = (bytes) => {
   return `${v.toFixed(1)} ${units[i]}`;
 };
 
-// Lower = more compatible codec. AV1 (av01) fails in many players -> drop it.
+// Codec compatibility: H.264 (avc1) plays everywhere; AV1 (av01) does not.
 const codecRank = (mimeType = '') => {
-  if (/avc1/i.test(mimeType)) return 0;   // H.264 — plays everywhere
-  if (/vp9/i.test(mimeType))  return 1;   // VP9 — widely supported
-  if (/av01/i.test(mimeType)) return 2;   // AV1 — patchy support
+  if (/avc1/i.test(mimeType)) return 0;
+  if (/vp9/i.test(mimeType))  return 1;
+  if (/av01/i.test(mimeType)) return 2;
   return 3;
 };
-const heightOf = (q) => { const m = String(q).match(/(\d+)p/i); return m ? Number(m[1]) : 0; };
 
 function buildFormats(videos) {
-  // One clean button per resolution, preferring the most compatible codec.
+  // Keep only mp4 (so it muxes into .mp4 cleanly), drop AV1,
+  // then collapse to ONE entry per resolution (the most compatible codec).
   const best = new Map();
   for (const v of videos) {
     if (!v.url || v.extension !== 'mp4') continue;
@@ -58,7 +56,7 @@ function buildFormats(videos) {
         quality,
         type: 'MP4',
         size: v.sizeText || bytesToSize(v.size),
-        height: v.height || heightOf(quality),
+        height: v.height || 0,
         _rank: rank,
         _size: v.size || 0,
       });
@@ -67,12 +65,14 @@ function buildFormats(videos) {
   return Array.from(best.values()).sort((a, b) => b.height - a.height);
 }
 
+// Pick the ORIGINAL-language audio (not a dubbed ar/bn/de/... track),
+// preferring AAC (m4a) so it muxes into MP4 with no re-encode.
 function pickAudio(audios) {
   if (!Array.isArray(audios) || audios.length === 0) return null;
   const isOriginal = (a) => /acont%3Doriginal|acont=original/i.test(a.url || '');
-  // AAC (m4a) muxes into MP4 cleanly; Opus (weba) needs a re-encode.
-  const m4a = audios.filter((a) => a.extension === 'm4a' && a.url);
-  const pool = m4a.length ? m4a : audios.filter((a) => a.url);
+  const withUrl = audios.filter((a) => a.url);
+  const m4a = withUrl.filter((a) => a.extension === 'm4a');
+  const pool = m4a.length ? m4a : withUrl;
   const original = pool.filter(isOriginal);
   const chosen = (original.length ? original : pool)
     .slice()
@@ -83,14 +83,13 @@ function pickAudio(audios) {
 
 export async function getVideoDetails(videoId) {
   if (!RAPIDAPI_KEY) {
-    throw new Error("The downloader isn't set up yet. Please add your key and redeploy.");
+    throw new Error("The downloader isn't set up yet. Please add your API key and redeploy.");
   }
 
-  // urlAccess=proxy => links are not locked to one IP, so they actually download.
   const url =
     `https://${RAPIDAPI_HOST}/v2/video/details` +
     `?videoId=${encodeURIComponent(videoId)}` +
-    `&urlAccess=proxy&videos=auto&audios=auto`;
+    `&urlAccess=normal&videos=auto&audios=auto`;
 
   let response;
   try {
@@ -124,5 +123,12 @@ export async function getVideoDetails(videoId) {
   }
 
   const audio = pickAudio((data.audios && data.audios.items) || []);
-  return { title, thumbnail, formats, audioUrl: audio ? audio.url : null, audioExt: audio ? audio.ext : null };
+
+  return {
+    title,
+    thumbnail,
+    formats,
+    audioUrl: audio ? audio.url : null,
+    audioExt: audio ? audio.ext : null,
+  };
 }
